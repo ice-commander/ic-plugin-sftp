@@ -1,7 +1,6 @@
 use crate::ssh::Config;
 use crate::tunnel::Endpoint;
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -50,8 +49,10 @@ fn run(
     resize_rx: mpsc::Receiver<(u16, u16)>,
 ) -> Result<(), String> {
     let address = format!("{}:{}", cfg.host, cfg.port);
-    let tcp = TcpStream::connect(&address).map_err(|e| format!("cannot reach {address}: {e}"))?;
+    let tcp = crate::ssh::dial(&cfg.host, cfg.port, cfg.connect_timeout)
+        .map_err(|e| format!("cannot reach {address}: {e}"))?;
     let mut session = ssh2::Session::new().map_err(|e| e.to_string())?;
+    session.set_timeout(crate::ssh::timeout_ms(cfg.request_timeout));
     session.set_tcp_stream(tcp);
     session
         .handshake()

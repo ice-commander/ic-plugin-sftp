@@ -20,6 +20,8 @@ pub struct TunnelConfig {
     pub pass: Option<String>,
     pub key_path: Option<String>,
     pub passphrase: Option<String>,
+    pub connect_timeout: Option<Duration>,
+    pub request_timeout: Option<Duration>,
 }
 
 pub struct TunnelSession {
@@ -75,10 +77,11 @@ pub fn ensure_tunnel_helper(
         .map_err(|e| format!("Failed to get local port: {e}"))?
         .port();
 
-    let tcp = TcpStream::connect(format!("{t_host}:{t_port}"))
+    let tcp = crate::ssh::dial(t_host, t_port, cfg.connect_timeout)
         .map_err(|e| format!("Tunnel TCP connect error: {e}"))?;
     let mut sess =
         ssh2::Session::new().map_err(|e| format!("Failed to create SSH session: {e}"))?;
+    sess.set_timeout(crate::ssh::timeout_ms(cfg.request_timeout));
     sess.set_tcp_stream(tcp);
     sess.handshake()
         .map_err(|e| format!("Tunnel SSH Handshake failed: {e}"))?;

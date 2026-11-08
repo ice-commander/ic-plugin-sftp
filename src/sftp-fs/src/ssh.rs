@@ -1,8 +1,9 @@
 use crate::tunnel::{Endpoint, TunnelConfig, TunnelSlot};
 use ssh2::Session;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Config {
@@ -13,6 +14,8 @@ pub struct Config {
     pub key_path: Option<String>,
     pub passphrase: Option<String>,
     pub tunnel: Option<TunnelConfig>,
+    pub connect_timeout: Option<Duration>,
+    pub request_timeout: Option<Duration>,
 }
 
 pub struct Entry {
@@ -77,16 +80,41 @@ pub fn on_server(path: &str) -> &str {
 }
 
 pub struct Session2 {
-    /// Held, not read: dropping it takes the `Sftp` channel with it.
-    #[allow(dead_code)]
+    /// Dropping it takes the `Sftp` channel with it.
     pub session: Session,
     pub sftp: ssh2::Sftp,
 }
 
+pub(crate) fn dial(host: &str, port: u16, limit: Option<Duration>) -> std::io::Result<TcpStream> {
+    let Some(limit) = limit else {
+        return TcpStream::connect((host, port));
+    };
+    let mut failure = std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("no address for {host}"),
+    );
+    for address in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, limit) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
+pub(crate) fn timeout_ms(limit: Option<Duration>) -> u32 {
+    limit.map_or(0, |d| d.as_millis().min(u32::MAX as u128) as u32)
+}
+
+fn liveness_timeout_ms(request: Option<Duration>) -> u32 {
+    let full = request.map(|d| d.as_millis() as u64).unwrap_or(20_000);
+    (full / 5).clamp(1_000, 3_000) as u32
+}
+
 fn connect(cfg: &Config, host: &str, port: u16) -> Result<Session2, String> {
-    let tcp =
-        TcpStream::connect(format!("{host}:{port}")).map_err(|e| format!("TCP Connect: {e}"))?;
+    let tcp = dial(host, port, cfg.connect_timeout).map_err(|e| format!("TCP Connect: {e}"))?;
     let mut session = Session::new().map_err(|e| format!("Session Create: {e}"))?;
+    session.set_timeout(timeout_ms(cfg.request_timeout));
     session.set_tcp_stream(tcp);
     session
         .handshake()
@@ -124,8 +152,12 @@ fn delete_recursive(sftp: &ssh2::Sftp, path: &Path) -> Result<(), String> {
 }
 
 impl Session2 {
-    fn alive(&self) -> bool {
-        self.sftp.stat(Path::new(".")).is_ok()
+    fn alive(&self, request: Option<Duration>) -> bool {
+        let previous = self.session.timeout();
+        self.session.set_timeout(liveness_timeout_ms(request));
+        let alive = self.sftp.stat(Path::new(".")).is_ok();
+        self.session.set_timeout(previous);
+        alive
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<Entry>, String> {
@@ -253,7 +285,7 @@ impl Mount {
         let (host, port) = self.endpoint().resolve()?;
         for attempt in 0..2 {
             let usable = match &self.session {
-                Some(open) => open.alive(),
+                Some(open) => open.alive(self.cfg.request_timeout),
                 None => false,
             };
             if !usable {
@@ -286,6 +318,8 @@ mod tests {
             key_path: key.map(str::to_string),
             passphrase: None,
             tunnel: None,
+            connect_timeout: None,
+            request_timeout: None,
         }
     }
 

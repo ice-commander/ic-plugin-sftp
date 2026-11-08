@@ -47,6 +47,16 @@ fn text_of(settings: &serde_json::Value, key: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+fn limit_of(settings: &serde_json::Value, key: &str) -> Option<std::time::Duration> {
+    match text_of(settings, key)
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(20)
+    {
+        0 => None,
+        secs => Some(std::time::Duration::from_secs(secs)),
+    }
+}
+
 fn flag_of(settings: &serde_json::Value, key: &str) -> bool {
     match settings.get(key) {
         Some(serde_json::Value::Bool(on)) => *on,
@@ -66,6 +76,8 @@ fn tunnel_of(settings: &serde_json::Value) -> Option<TunnelConfig> {
         pass: text_of(settings, "tunnel_pass"),
         key_path: text_of(settings, "tunnel_key_path"),
         passphrase: text_of(settings, "tunnel_passphrase"),
+        connect_timeout: limit_of(settings, "ic.connect_timeout_secs"),
+        request_timeout: limit_of(settings, "ic.request_timeout_secs"),
     })
 }
 
@@ -96,6 +108,8 @@ pub extern "C" fn open(bytes: *const u8, len: u64, _user_data: *mut c_void) -> I
         key_path: text_of(&settings, "key_path"),
         passphrase: text_of(&settings, "passphrase"),
         tunnel: tunnel_of(&settings),
+        connect_timeout: limit_of(&settings, "ic.connect_timeout_secs"),
+        request_timeout: limit_of(&settings, "ic.request_timeout_secs"),
     };
     Box::into_raw(Box::new(Mounted {
         mount: ssh::Mount::new(cfg),
@@ -211,6 +225,7 @@ pub extern "C" fn stream_open(
     handle: IcFsHandle,
     path: *const c_char,
     mode: u32,
+    _size: u64,
 ) -> ic_plugin_api::IcFsStream {
     let path = wanted(path);
     let opened = held(handle, |mounted| {
@@ -447,6 +462,7 @@ pub fn vtable() -> IcFsVTable {
         stream_close: Some(stream_close),
         copy_within: None,
         on_disk: None,
+        stream_abort: None,
     }
 }
 
@@ -932,7 +948,12 @@ mod tests {
 
         let body = vec![b'x'; 3 * 1024 * 1024];
 
-        let out = stream_open(handle, at(&path).as_ptr(), ic_plugin_api::IC_OPEN_WRITE);
+        let out = stream_open(
+            handle,
+            at(&path).as_ptr(),
+            ic_plugin_api::IC_OPEN_WRITE,
+            ic_plugin_api::IC_SIZE_UNKNOWN,
+        );
         assert!(!out.is_null(), "opening to write: {}", failure_of(handle));
         let mut sent = 0usize;
         let mut writes = 0;
@@ -949,7 +970,12 @@ mod tests {
         assert_eq!(stream_close(out), IC_OK, "{}", failure_of(handle));
         assert_eq!(sent, body.len());
 
-        let input = stream_open(handle, at(&path).as_ptr(), ic_plugin_api::IC_OPEN_READ);
+        let input = stream_open(
+            handle,
+            at(&path).as_ptr(),
+            ic_plugin_api::IC_OPEN_READ,
+            ic_plugin_api::IC_SIZE_UNKNOWN,
+        );
         assert!(!input.is_null(), "opening to read: {}", failure_of(handle));
         let mut got = Vec::new();
         let mut window = vec![0u8; 256 * 1024];

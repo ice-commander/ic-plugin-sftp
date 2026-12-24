@@ -1,4 +1,5 @@
 use crate::tunnel::{Endpoint, TunnelConfig, TunnelSlot};
+use ic_plugin_connection::Entry;
 use ssh2::Session;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -16,14 +17,6 @@ pub struct Config {
     pub tunnel: Option<TunnelConfig>,
     pub connect_timeout: Option<Duration>,
     pub request_timeout: Option<Duration>,
-}
-
-pub struct Entry {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-    pub modified: u64,
-    pub permissions: Option<u32>,
 }
 
 pub(crate) fn expand_tilde(path: &str) -> std::path::PathBuf {
@@ -125,27 +118,29 @@ fn connect(cfg: &Config, host: &str, port: u16) -> Result<Session2, String> {
     Ok(Session2 { session, sftp })
 }
 
+fn refused(path: &Path) -> impl Fn(ssh2::Error) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
 fn delete_recursive(sftp: &ssh2::Sftp, path: &Path) -> Result<(), String> {
-    if let Ok(stat) = sftp.stat(path) {
+    if let Ok(stat) = sftp.lstat(path) {
         if stat.is_dir() {
-            if let Ok(entries) = sftp.readdir(path) {
-                for (sub, sub_stat) in entries {
-                    let name = sub
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    if name == "." || name == ".." {
-                        continue;
-                    }
-                    if sub_stat.is_dir() {
-                        let _ = delete_recursive(sftp, &sub);
-                    } else {
-                        let _ = sftp.unlink(&sub);
-                    }
+            for (sub, sub_stat) in sftp.readdir(path).map_err(refused(path))? {
+                let name = sub
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                if sub_stat.is_dir() {
+                    delete_recursive(sftp, &sub)?;
+                } else {
+                    sftp.unlink(&sub).map_err(refused(&sub))?;
                 }
             }
-            return sftp.rmdir(path).map_err(|e| e.to_string());
+            return sftp.rmdir(path).map_err(refused(path));
         }
     }
     sftp.unlink(path).map_err(|e| e.to_string())
@@ -207,7 +202,8 @@ impl Session2 {
             .sftp
             .create(Path::new(path))
             .map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        file.close().map_err(|e| e.to_string())
     }
 
     pub fn create_dir(&self, path: &str) -> Result<(), String> {
@@ -294,7 +290,9 @@ impl Mount {
             let open = self.session.as_ref().expect("just connected");
             match work(open) {
                 Ok(value) => return Ok(value),
-                Err(reason) if attempt == 1 => return Err(reason),
+                Err(reason) if attempt == 1 || open.alive(self.cfg.request_timeout) => {
+                    return Err(reason)
+                }
                 Err(reason) => {
                     crate::note(&format!("{host}:{port}, reconnecting once after"), &reason);
                     self.session = None;

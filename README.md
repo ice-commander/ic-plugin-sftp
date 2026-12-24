@@ -31,10 +31,10 @@ on the one file or folder it names, never what is under it. Nothing is marked
 read-only.
 
 One session is kept per mount and reused. Before each call it is checked with a
-`stat` of the login folder, and a call that fails once reconnects and is tried
-again — so a connection dropped while the panel sat idle costs one retry rather
-than an error. What did fail is kept as text and handed back through
-`last_error`.
+`stat` of the login folder, and a call that fails because the connection is gone
+is tried once more on a new one — so a connection dropped while the panel sat
+idle costs one retry rather than an error. A refusal is reported as it came.
+What did fail is kept as text and handed back through `last_error`.
 
 ## The SSH tunnel
 
@@ -43,8 +43,8 @@ With **Use SSH Tunnel** on, the plugin logs in to the jump host and listens on
 `direct-tcpip` channel through the jump session to the server's host and port,
 as the jump host sees them, and the SFTP session connects to that local port
 instead of the server. One jump session is kept per mount: while it is
-authenticated it is reused, otherwise — or once a channel through it fails
-because the jump host's connection is gone — it is dropped and a new one is
+authenticated it is reused, otherwise — or once a channel through it cannot be
+opened because the jump host is gone or silent — it is dropped and a new one is
 opened.
 The tunnel lives as long as the mount; closing the mount stops the listener, and
 the jump session goes once the last connection through it ends.
@@ -61,8 +61,8 @@ tunnel on it goes through the same local port, opening the tunnel first if the
 mount has not yet. It runs on a thread with `std` channels and polls
 non-blocking, so reading, writing and resizing all go through the same loop.
 
-The key path is `~`-expanded for the file side and not for the terminal, which
-takes it as written.
+Both sign in through the same code, so the terminal takes the same key,
+`~`-expanded, or password as the files.
 
 ## Building
 

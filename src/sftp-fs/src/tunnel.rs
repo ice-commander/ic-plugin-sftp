@@ -3,12 +3,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const PUMP_IDLE: Duration = Duration::from_millis(5);
 const LIBSSH2_ERROR_SOCKET_SEND: i32 = -7;
 const LIBSSH2_ERROR_SOCKET_DISCONNECT: i32 = -13;
+const LIBSSH2_ERROR_EAGAIN: i32 = -37;
 const LIBSSH2_ERROR_SOCKET_RECV: i32 = -43;
 
 #[derive(Clone)]
@@ -165,6 +166,15 @@ fn transport_lost(e: &ssh2::Error) -> bool {
     )
 }
 
+fn unfinished(e: &ssh2::Error) -> bool {
+    e.code() == ssh2::ErrorCode::Session(LIBSSH2_ERROR_EAGAIN)
+}
+
+fn out_of_time(session: &ssh2::Session, since: Instant) -> bool {
+    let limit = session.timeout();
+    limit > 0 && since.elapsed() >= Duration::from_millis(limit.into())
+}
+
 // A non-blocking libssh2 read answers 0 both at the end and when it has nothing yet.
 fn at_end(sess_c: &Mutex<ssh2::Session>, channel: &ssh2::Channel) -> bool {
     let _sess_lock = sess_c.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,19 +188,22 @@ fn pump(
     sess_c: &Mutex<ssh2::Session>,
     tunnel_c: &Weak<Mutex<Option<TunnelSession>>>,
 ) {
-    let mut channel = {
+    let asked = Instant::now();
+    // A blocking call would hold the lock another channel needs to finish its half-sent packet.
+    let mut channel = loop {
         let sess_lock = sess_c.lock().unwrap_or_else(|e| e.into_inner());
-        sess_lock.set_blocking(true);
-        let ch_res = sess_lock.channel_direct_tcpip(target_host, target_port, None);
-        sess_lock.set_blocking(false);
-        match ch_res {
-            Ok(ch) => ch,
+        match sess_lock.channel_direct_tcpip(target_host, target_port, None) {
+            Ok(ch) => break ch,
+            Err(e) if unfinished(&e) && !out_of_time(&sess_lock, asked) => {
+                drop(sess_lock);
+                std::thread::sleep(PUMP_IDLE);
+            }
             Err(e) => {
                 crate::note(
                     &format!("tunnel could not open a channel to {target_host}:{target_port}"),
                     &e,
                 );
-                if !sess_lock.authenticated() || transport_lost(&e) {
+                if !sess_lock.authenticated() || transport_lost(&e) || unfinished(&e) {
                     crate::note("tunnel", "the jump host connection is gone, it will be reopened");
                     drop(sess_lock);
                     if let Some(tunnel) = tunnel_c.upgrade() {
@@ -297,6 +310,30 @@ fn pump(
 
         if !progressed {
             std::thread::sleep(PUMP_IDLE);
+        }
+    }
+
+    let leaving = Instant::now();
+    loop {
+        let sess_lock = sess_c.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the call that half sent a packet can finish it, and the whole session waits until then.
+        if tcp_len > 0 {
+            let again = channel.write(&buf_tcp[tcp_offset..tcp_offset + tcp_len]);
+            if !matches!(again, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+                tcp_len = 0;
+            }
+        }
+        let _ = channel.read(&mut buf_ssh);
+        match channel.close() {
+            Err(e) if unfinished(&e) && !out_of_time(&sess_lock, leaving) => {
+                drop(sess_lock);
+                std::thread::sleep(PUMP_IDLE);
+            }
+            _ => {
+                // ssh2 frees a channel without taking its session's lock.
+                drop(channel);
+                return;
+            }
         }
     }
 }

@@ -11,9 +11,12 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ic-plugin-api = { workspace = true }
+ic-plugin-connection = { workspace = true }
 ssh2 = { version = "0.9.5", features = ["vendored-openssl"] }
-serde_json = { workspace = true }
 dirs = "6.0.0"
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [features]
 default = ["export-abi"]
